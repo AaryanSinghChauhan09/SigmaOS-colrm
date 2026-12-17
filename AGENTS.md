@@ -19,3 +19,7 @@ cargo fmt --check
 - NO DEMO & NO STUB — real working code only.
 - Fidelity target: byte-identical observable behaviour vs util-linux
   `colrm(1)` where applicable.
+
+## Repository Skill
+
+- Read `.agents/skills/sigmaos-colrm-maintenance/SKILL.md` before changing code, tests, manifests, or documentation.
