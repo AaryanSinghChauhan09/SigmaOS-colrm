@@ -1,6 +1,6 @@
 ---
 name: sigmaos-colrm-maintenance
-description: Maintain SigmaOS-colrm (system): util-linux colrm text filter
+description: "Maintain SigmaOS-colrm (system): util-linux colrm text filter"
 ---
 
 # SigmaOS-colrm Maintenance & Parity Skill
