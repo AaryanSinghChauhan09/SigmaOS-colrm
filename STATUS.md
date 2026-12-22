@@ -15,7 +15,7 @@
 
 ## Contract
 
-- Provides:  colrm
+- Provides:  `colrm`
 - Depends on:  
 - Interconnect hook: `tools-sigmaos.sh`
 
