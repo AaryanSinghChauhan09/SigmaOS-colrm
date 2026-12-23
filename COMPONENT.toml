@@ -8,7 +8,7 @@ description = "util-linux colrm text filter"
 upstream = []
 
 [contract]
-provides = ["colrm"]
+provides = ["colrm", "sigmaos-colrm"]
 depends_on = []
 
 [maturity]
