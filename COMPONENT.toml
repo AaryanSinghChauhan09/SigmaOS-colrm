@@ -1,5 +1,5 @@
 [component]
-name = "colrm"
+name = "SigmaOS-colrm"
 tier = 2
 stability = "stable"
 language = "rust"
