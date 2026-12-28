@@ -1,216 +1,315 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! colrm — filter out the specified columns.
+//! SigmaOS-colrm engine — a faithful port of util-linux 2.41.3
+//! `text-utils/colrm.c`.
 //!
-//! Faithful port of util-linux `colrm(1)`: streams stdin and drops the
-//! characters whose end-column falls inside `[first, last]` (1-based,
-//! inclusive). Tabs advance to the next multiple-of-eight column, `\b`
-//! steps back one column, and wide characters that straddle a boundary
-//! are padded with spaces. With no `last`, removal runs to end of line.
+//! Column filtering uses the same libc wide-character primitives the C
+//! implementation uses (`setlocale`, `fgetwc`, `putwc`, `wcwidth`), so
+//! locale-dependent column widths and multibyte handling match
+//! byte-for-byte. `unsafe` is required for the libc stdio FFI — there is
+//! no safe-std equivalent for wide-char stdio.
 
-#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use unicode_width::UnicodeWidthChar;
+/// `wint_t` — `unsigned int` on Linux/glibc.
+#[allow(non_camel_case_types)]
+type wint_t = u32;
 
-/// Decode input bytes to wide chars. In UTF-8 mode an invalid sequence
-/// truncates the stream (as `getwc` hitting `WEOF` would); in single-byte
-/// mode each byte maps to its value and bytes >= 0x80 end the stream.
-fn decode(data: &[u8], utf8: bool) -> Vec<u32> {
-    if !utf8 {
-        return data
-            .iter()
-            .take_while(|&&b| b < 0x80)
-            .map(|&b| b as u32)
-            .collect();
-    }
-    let mut out = Vec::with_capacity(data.len());
-    let mut i = 0;
-    while i < data.len() {
-        let b = data[i];
-        if b < 0x80 {
-            out.push(b as u32);
-            i += 1;
-            continue;
-        }
-        let (len, mut cp) = if b >= 0xf0 {
-            (4usize, (b & 0x07) as u32)
-        } else if b >= 0xe0 {
-            (3, (b & 0x0f) as u32)
-        } else if b >= 0xc0 {
-            (2, (b & 0x1f) as u32)
-        } else {
-            break;
-        };
-        if i + len > data.len() {
-            break;
-        }
-        let mut ok = true;
-        for k in 1..len {
-            let cb = data[i + k];
-            if cb & 0xc0 != 0x80 {
-                ok = false;
-                break;
-            }
-            cp = (cp << 6) | (cb & 0x3f) as u32;
-        }
-        if !ok || cp > 0x10ffff || (0xd800..0xe000).contains(&cp) {
-            break;
-        }
-        out.push(cp);
-        i += len;
-    }
-    out
+// Wide-character stdio is not exposed by the `libc` crate; these are
+// the exact symbols the C implementation links against.  `stdin` /
+// `stdout` are the real glibc globals so buffering behaviour
+// (including the `close_stdout` write-error path) is identical.
+extern "C" {
+    static stdin: *mut libc::FILE;
+    static stdout: *mut libc::FILE;
+    #[link_name = "fgetwc"]
+    fn sys_fgetwc(stream: *mut libc::FILE) -> wint_t;
+    #[link_name = "putwc"]
+    fn sys_putwc(wc: wint_t, stream: *mut libc::FILE) -> wint_t;
+    #[link_name = "wcwidth"]
+    fn sys_wcwidth(wc: wint_t) -> libc::c_int;
 }
 
-/// `iswprint`/`wcwidth` for the active locale.
-struct Col {
-    utf8: bool,
-}
+/// `WEOF` as returned by `fgetwc`/`putwc`.
+pub const WEOF: u32 = u32::MAX;
 
-impl Col {
-    fn is_wprint(&self, c: u32) -> bool {
-        if !self.utf8 {
-            return (0x20..0x7f).contains(&c);
-        }
-        let Some(ch) = char::from_u32(c) else {
-            return false;
-        };
-        !ch.is_control() && UnicodeWidthChar::width(ch).is_some()
-    }
-
-    fn wcwidth(&self, c: u32) -> u64 {
-        if !self.is_wprint(c) {
-            return u64::MAX; // C wcwidth -1
-        }
-        if !self.utf8 {
-            return 1;
-        }
-        char::from_u32(c)
-            .and_then(UnicodeWidthChar::width)
-            .map(|w| w as u64)
-            .unwrap_or(u64::MAX)
+/// Apply the locale from the environment (`setlocale(LC_ALL, "")`).
+pub fn init_locale() {
+    // SAFETY: setlocale is a plain libc call; the empty string selects
+    // the environment locale, matching the C startup sequence.
+    unsafe {
+        libc::setlocale(libc::LC_ALL, c"".as_ptr());
     }
 }
 
-/// Emit `c` like `putwc`: UTF-8 encoding in UTF-8 locales, the raw byte
-/// value otherwise (the decoder guarantees c < 0x80 there).
-fn put_char(out: &mut Vec<u8>, c: u32, utf8: bool) {
-    if utf8 {
-        if let Some(ch) = char::from_u32(c) {
-            let mut buf = [0u8; 4];
-            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-        }
-    } else if c <= 0xff {
-        out.push(c as u8);
+/// Restore the default `SIGPIPE` disposition (Rust ignores it at
+/// startup; the reference implementation dies on SIGPIPE).
+pub fn reset_sigpipe() {
+    // SAFETY: signal(2) disposition reset; no handler state involved.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 }
 
-/// Width `w` of the character that was just consumed, mirroring the C
-/// `getwc` + `wcwidth` accounting in `process_input()`.
-fn char_width(col: &Col, c: u32, ct: u64) -> u64 {
-    match c {
-        0x09 => (ct.wrapping_add(8) & !7).wrapping_sub(ct), // '\t'
-        0x08 => {
-            // C computes this in unsigned long: (ct ? ct - 1 : 0) - ct,
-            // which wraps to u64::MAX (i.e. -1) when ct > 0.
-            if ct > 0 {
-                u64::MAX
-            } else {
-                0
-            }
-        }
-        _ => {
-            let w = col.wcwidth(c);
-            if w == u64::MAX {
-                0
-            } else {
-                w
-            }
-        }
-    }
-}
-
-/// Run the colrm filter over `data`.
+/// Read one wide character from stdin.
 ///
-/// `first`/`last` are the 1-based inclusive column bounds; `last == 0`
-/// removes through end of line. `first == 0` disables filtering.
-pub fn run(data: &[u8], first: u64, last: u64, utf8: bool) -> Vec<u8> {
-    let chars = decode(data, utf8);
-    let col = Col { utf8 };
-    let mut out = Vec::with_capacity(data.len());
-    let mut idx = 0usize;
+/// Returns `Ok(Some(wc))` for a character, `Ok(None)` on EOF, and
+/// `Err(errno)` when `fgetwc` fails (e.g. `EILSEQ` on invalid input).
+pub fn fgetwc_stdin() -> Result<Option<u32>, i32> {
+    // SAFETY: stdin is a valid FILE* for the process lifetime.
+    let c = unsafe { sys_fgetwc(stdin) };
+    if c == WEOF as wint_t {
+        // SAFETY: ferror on stdin is a plain query.
+        if unsafe { libc::ferror(stdin) } != 0 {
+            // SAFETY: __errno_location is the thread-local errno accessor.
+            let e = unsafe { *libc::__errno_location() };
+            return Err(e);
+        }
+        return Ok(None);
+    }
+    Ok(Some(c as u32))
+}
+
+/// Write one wide character to stdout (errors ignored, as upstream).
+pub fn putwc_stdout(c: u32) {
+    // SAFETY: stdout is a valid FILE*; the return value is
+    // intentionally discarded exactly like the C `putwc` calls.
+    unsafe {
+        sys_putwc(c as wint_t, stdout);
+    }
+}
+
+/// `strerror(3)` text for an errno value.
+pub fn errno_str(e: i32) -> String {
+    // SAFETY: strerror returns a pointer to a static/thread-local
+    // buffer; the contents are copied out immediately.
+    unsafe {
+        let p = libc::strerror(e);
+        if p.is_null() {
+            String::new()
+        } else {
+            std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+        }
+    }
+}
+
+/// `wcwidth(3)` for a wide character.
+pub fn wcwidth(c: u32) -> i32 {
+    // SAFETY: wcwidth is a pure query function.
+    unsafe { sys_wcwidth(c as wint_t) }
+}
+
+/// Flush stdout and report the upstream `close_stdout` failure.
+///
+/// Returns `false` when a write/flush error is pending — the caller
+/// prints `<prog>: write error` and exits 1 (matching `close_stdout`).
+pub fn flush_stdout() -> bool {
+    // SAFETY: fflush/ferror on stdout are plain stdio calls.
+    unsafe {
+        libc::fflush(stdout);
+        if libc::ferror(stdout) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Display width of `c` for column accounting, mirroring the C code:
+/// everything except tab/backspace/newline uses `wcwidth` clamped at 0.
+pub fn char_width(c: u32) -> i32 {
+    let w = wcwidth(c);
+    if w < 0 {
+        0
+    } else {
+        w
+    }
+}
+
+/// Width bookkeeping for one character, shared by phases 1 and 2.
+///
+/// Mirrors the C `int w` arithmetic: the unsigned-long intermediate is
+/// truncated to 32 bits and sign-extended, exactly like the C
+/// assignment to `int`.
+fn advance(ct: u64, c: u32) -> (u64, i64) {
+    let w: i64 = if c == b'\t' as u32 {
+        // ((ct + 8) & ~7) - ct  in unsigned long, then to int
+        let v = (ct.wrapping_add(8) & !7u64).wrapping_sub(ct);
+        (v as u32) as i32 as i64
+    } else if c == 0x08 {
+        // '\b': w = (ct ? ct - 1 : 0) - ct  (−1 or 0)
+        if ct > 0 {
+            -1
+        } else {
+            0
+        }
+    } else {
+        char_width(c) as i64
+    };
+    (ct.wrapping_add(w as u64), w)
+}
+
+/// One pass of upstream `process_input(first, last)`.
+///
+/// Returns `Ok(true)` when a line boundary was crossed inside the
+/// removal/padding phase (caller must invoke again for the next line),
+/// `Ok(false)` on EOF, and `Err(errno)` on a stdin read error.
+pub fn process_input(first: u64, last: u64) -> Result<bool, i32> {
     let mut ct: u64 = 0;
 
-    // Equivalent of the outer `while (process_input(first, last))` loop:
-    // `ct` restarts at 0 after every emitted newline.
-    'outer: loop {
-        // --- first region: copy until a char ends at/after `first` ---
-        let mut w: u64;
-        loop {
-            if idx >= chars.len() {
-                return out;
-            }
-            let c = chars[idx];
-            idx += 1;
-            w = char_width(&col, c, ct);
-            ct = ct.wrapping_add(w);
-            if c == b'\n' as u32 {
-                put_char(&mut out, c, utf8);
-                ct = 0;
-                continue 'outer;
-            }
-            if first == 0 || ct < first {
-                put_char(&mut out, c, utf8);
-                continue;
-            }
-            break;
+    // Phase 1: print characters while before the removal region.
+    let break_w: i64 = loop {
+        let c = match fgetwc_stdin()? {
+            Some(c) => c,
+            None => return Ok(false),
+        };
+        let (nct, w) = advance(ct, c);
+        ct = nct;
+        if c == b'\n' as u32 {
+            putwc_stdout(c);
+            ct = 0;
+            continue;
         }
+        if first == 0 || ct < first {
+            putwc_stdout(c);
+            continue;
+        }
+        break w;
+    };
 
-        // The breaking char straddled `first` (e.g. a tab): pad the cells
-        // before `first` that it covered.
-        let mut i = ct.wrapping_sub(w).wrapping_add(1);
-        while i < first {
-            out.push(b' ');
-            i += 1;
-        }
-
-        // --- removal region: drop chars until ct reaches `last` ---
-        while last == 0 || ct < last {
-            if idx >= chars.len() {
-                return out;
-            }
-            let c = chars[idx];
-            idx += 1;
-            if c == b'\n' as u32 {
-                put_char(&mut out, c, utf8);
-                ct = 0;
-                continue 'outer;
-            }
-            ct = ct.wrapping_add(char_width(&col, c, ct));
-        }
-
-        // --- tail of line: copy verbatim, padding a straddled `last` ---
-        let mut padded = false;
-        loop {
-            if idx >= chars.len() {
-                return out;
-            }
-            let c = chars[idx];
-            idx += 1;
-            if c == b'\n' as u32 {
-                put_char(&mut out, c, utf8);
-                ct = 0;
-                continue 'outer;
-            }
-            if !padded && last < ct {
-                let mut i = last;
-                while i < ct {
-                    out.push(b' ');
-                    i += 1;
-                }
-                padded = true;
-            }
-            put_char(&mut out, c, utf8);
-        }
+    // Pad out to the `first` column before the removal region.
+    for _ in ct.wrapping_sub(break_w as u64).wrapping_add(1)..first {
+        putwc_stdout(b' ' as u32);
     }
+
+    // Phase 2: consume the removal region.
+    while last == 0 || ct < last {
+        let c = match fgetwc_stdin()? {
+            Some(c) => c,
+            None => return Ok(false),
+        };
+        if c == b'\n' as u32 {
+            putwc_stdout(c);
+            return Ok(true);
+        }
+        ct = advance(ct, c).0;
+    }
+
+    // Phase 3: print the rest of the line, padding once if needed.
+    let mut padding = false;
+    loop {
+        let c = match fgetwc_stdin()? {
+            Some(c) => c,
+            None => return Ok(false),
+        };
+        if c == b'\n' as u32 {
+            putwc_stdout(c);
+            return Ok(true);
+        }
+        if !padding && last < ct {
+            for _ in last..ct {
+                putwc_stdout(b' ' as u32);
+            }
+            padding = true;
+        }
+        putwc_stdout(c);
+    }
+}
+
+/// C-locale `isspace` (includes `\v`, which Rust's
+/// `is_ascii_whitespace` omits).
+fn is_space_c(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// Result of a `strtoimax`/`strtoumax`-style scan.
+struct Scan {
+    /// Magnitude accumulated during the digit run (saturated well past
+    /// `u64::MAX` so overflow stays detectable).
+    mag: u128,
+    /// Position just past the last consumed digit; `usize::MAX` marks
+    /// "no conversion performed" (endptr == str).
+    end: usize,
+    /// Whether the magnitude contains a nonzero digit.
+    nonzero: bool,
+    /// Whether a `-` sign was present.
+    neg: bool,
+    /// Whether the magnitude exceeded `u64::MAX`.
+    overflow: bool,
+}
+
+/// Shared scan: skip C-locale whitespace, optional sign, decimal digits.
+fn scan_num(s: &str) -> Scan {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && is_space_c(bytes[i]) {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        neg = bytes[i] == b'-';
+        i += 1;
+    }
+    let mut mag: u128 = 0;
+    let mut nonzero = false;
+    let mut digits = false;
+    let mut overflow = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        digits = true;
+        let d = (bytes[i] - b'0') as u128;
+        if d != 0 {
+            nonzero = true;
+        }
+        if mag <= u128::from(u64::MAX) {
+            mag = mag.saturating_mul(10).saturating_add(d);
+        }
+        if mag > u128::from(u64::MAX) {
+            overflow = true;
+        }
+        i += 1;
+    }
+    Scan {
+        mag,
+        end: if digits { i } else { usize::MAX },
+        nonzero,
+        neg,
+        overflow,
+    }
+}
+
+/// `ul_strtou64(str, &num, 10)` — the parse behind `strtoul_or_err`.
+///
+/// Faithful to `lib/strutils.c`: a `strtoimax` negativity pre-check
+/// (`tmp < 0` → `ERANGE`, which catches `-` with any nonzero magnitude
+/// including values below `INT64_MIN`), then `strtoumax` whose `ERANGE`
+/// is reported *before* the end-pointer junk check.  `-0` parses to 0.
+///
+/// Returns `Ok(value)` or `Err(errno)` — `libc::EINVAL` for
+/// empty/junk input (caller prints `errx`, no suffix) and
+/// `libc::ERANGE` for negatives/overflow (caller prints `err`, with
+/// strerror suffix).
+pub fn parse_ulong(s: &str) -> Result<u64, i32> {
+    if s.is_empty() {
+        return Err(libc::EINVAL);
+    }
+    let scan = scan_num(s);
+
+    // strtoimax pass: tmp < 0 iff '-' sign with nonzero magnitude
+    // (clamped i64 results stay negative; "-0" yields +0).
+    if scan.neg && scan.nonzero {
+        return Err(libc::ERANGE);
+    }
+
+    // strtoumax pass: ERANGE precedes the end-pointer checks.
+    if scan.overflow {
+        return Err(libc::ERANGE);
+    }
+    if scan.end == usize::MAX || scan.end != s.len() {
+        return Err(libc::EINVAL);
+    }
+    let v = if scan.neg {
+        // Only reachable for "-0..." forms; strtoumax negates mod 2^64.
+        (u128::from(u64::MAX) + 1).wrapping_sub(scan.mag)
+    } else {
+        scan.mag
+    };
+    Ok((v & u128::from(u64::MAX)) as u64)
 }

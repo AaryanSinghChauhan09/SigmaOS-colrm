@@ -13,5 +13,5 @@ depends_on = []
 
 [maturity]
 status = "Implemented"
-test_evidence = "cargo test; 3800 differential cases vs util-linux colrm 2.39.3 (0 diffs)"
+test_evidence = "cargo test (21 tests); 316 differential invocations byte-identical vs util-linux colrm 2.41.3 stdout+stderr+rc"
 next_milestone = "Hardware and runtime integration"

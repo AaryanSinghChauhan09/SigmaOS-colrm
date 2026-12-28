@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 authors = ["SigmaOS Contributors"]
-description = "util-linux colrm text filter"
+description = "SigmaOS component: colrm — filter out specified columns from input (util-linux port)"
 repository = "https://github.com/AaryanSinghChauhan09/SigmaOS-colrm"
 license = "GPL-3.0-or-later"
-keywords = ["sigmaos", "os", "systems"]
+keywords = ["sigmaos", "os", "text"]
 categories = ["os"]
 publish = false
 
@@ -16,17 +16,8 @@ name = "sigmaos_colrm"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
-[[bin]]
-name = "colrm"
-path = "src/main.rs"
-
 [dependencies]
-thiserror = "1.0"
-log = "0.4"
-unicode-width = "0.2"
-
-[dev-dependencies]
-pretty_assertions = "1.4"
+libc = "0.2"
 
 [features]
 default = []
