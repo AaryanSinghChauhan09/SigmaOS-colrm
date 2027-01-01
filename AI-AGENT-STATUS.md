@@ -8,10 +8,10 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-colrm
 - **Description:** util-linux colrm text filter
-- **Implementation:** Rust — 3 source file(s), ~464 LOC + 1 shell script(s), ~4 LOC
+- **Implementation:** Rust — 4 source file(s), ~773 LOC + 1 shell script(s), ~4 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 3
-- **Last commit:** skills: add Pop!_OS and Bodhi Linux parity benchmarks (2026-12-24)
+- **Last commit:** docs(wiki): add _Sidebar.md navigation generated from wiki pages (2027-01-01)
 - **Working tree:** clean
 
 ## Connection status
@@ -27,7 +27,7 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Declared maturity:** `Implemented`
 - **Next milestone:** Hardware and runtime integration
-- **Test evidence:** cargo test; 3800 differential cases vs util-linux colrm 2.39.3 (0 diffs)
+- **Test evidence:** cargo test (21 tests); 316 differential invocations byte-identical vs util-linux colrm 2.41.3 stdout+stderr+rc
 - Declared next milestone: Hardware and runtime integration
 - Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
 - Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
