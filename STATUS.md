@@ -37,3 +37,16 @@
 - Provides: `colrm`, `sigmaos-colrm`
 - Depends on: none (libc only)
 - Interconnect hook: `tools-sigmaos.sh`
+
+<!-- sigmaos-whats-next:begin -->
+
+## What's next
+
+- **Declared maturity:** `Implemented`
+- **Next milestone:** Hardware and runtime integration
+- **Test evidence:** cargo test (21 tests); 316 differential invocations byte-identical vs util-linux colrm 2.41.3 stdout+stderr+rc
+- Declared next milestone: Hardware and runtime integration
+- Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
+- Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
+
+<!-- sigmaos-whats-next:end -->
