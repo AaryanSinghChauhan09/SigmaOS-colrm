@@ -2,6 +2,7 @@
 
 - [Home](Home.md)
 - [colrm_Wiki](colrm_Wiki.md) — SigmaOS-colrm Component Wiki
+- [Development-Plan](Development-Plan.md) — SigmaOS-colrm — Development Plan
 
 ## Fleet
 
